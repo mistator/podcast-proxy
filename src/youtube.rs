@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use chrono::DateTime;
 use anyhow::anyhow;
 use derive_more::{Deref, DerefMut};
@@ -72,6 +72,23 @@ struct YtThumbnail {
 /// yt-dlp processes used to fetch per-video data.
 const VIDEO_FETCH_PROCESSES: usize = 4;
 
+/// Video ids claimed in the in-flight set, released when dropped: once their fetch ends, or
+/// if it panics.
+struct InFlightIds {
+    ids: Vec<String>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for InFlightIds {
+    fn drop(&mut self) {
+        // a panicking fetch thread may have poisoned the lock: release the ids anyway
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in &self.ids {
+            in_flight.remove(id);
+        }
+    }
+}
+
 #[derive(Clone, Deref, DerefMut)]
 pub struct YouTube {
     #[deref]
@@ -112,27 +129,30 @@ impl YouTube {
     /// Fetches, in a background thread, the per-video data of `ids` not already being fetched.
     fn fetch_videos(&self, ids: impl Iterator<Item = String>) {
         // claim the ids that are neither cached nor being fetched by an earlier call
-        let missing_ids: Vec<String> = {
-            let mut in_flight = self.in_flight.lock().unwrap();
-            ids.filter(|id| !self.cache.contains(id).unwrap_or(false))
-                .filter(|id| in_flight.insert(id.clone()))
-                .collect()
+        let missing = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+            InFlightIds {
+                ids: ids
+                    .filter(|id| !self.cache.contains(id).unwrap_or(false))
+                    .filter(|id| in_flight.insert(id.clone()))
+                    .collect(),
+                in_flight: self.in_flight.clone(),
+            }
         };
 
-        if missing_ids.is_empty() {
+        if missing.ids.is_empty() {
             return;
         }
 
-        log::debug!("[YT-videos] fetching {} videos", missing_ids.len());
+        log::debug!("[YT-videos] fetching {} videos", missing.ids.len());
 
         let yt_dlp = self.libraries().youtube.clone();
         let cache = self.cache.clone();
-        let in_flight = self.in_flight.clone();
 
         std::thread::spawn(move || {
             // one yt-dlp process per chunk, to run a few at once without paying its startup per video
             std::thread::scope(|scope| {
-                for chunk in missing_ids.chunks(missing_ids.len().div_ceil(VIDEO_FETCH_PROCESSES)) {
+                for chunk in missing.ids.chunks(missing.ids.len().div_ceil(VIDEO_FETCH_PROCESSES)) {
                     scope.spawn(|| {
                         if let Err(err) = Self::fetch_video_chunk(&yt_dlp, chunk, &cache) {
                             log::warn!("[YT-videos] fetch failed: {err}");
@@ -140,13 +160,8 @@ impl YouTube {
                     });
                 }
             });
-
-            // release them, whether they were fetched or not, so failed ones can be retried
-            let mut in_flight = in_flight.lock().unwrap();
-            for id in &missing_ids {
-                in_flight.remove(id);
-            }
-            log::debug!("[YT-videos] done fetching {} videos", missing_ids.len());
+            log::debug!("[YT-videos] done fetching {} videos", missing.ids.len());
+            // dropping `missing` releases the ids, fetched or not, so failed ones can be retried
         });
     }
 
