@@ -1953,6 +1953,7 @@ dependencies = [
  "actix-files",
  "actix-web",
  "anyhow",
+ "chrono",
  "derive_more",
  "directories",
  "env_logger",
@@ -1961,6 +1962,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde-xml-rs",
+ "serde_json",
  "url",
  "yt-dlp",
 ]

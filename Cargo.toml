@@ -17,3 +17,5 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde-xml-rs = "0.8.2"
 anyhow = "1.0.104"
 yt-dlp = { version = "2.10.0", features = ["rustls", "hickory-dns"] }
+serde_json = "1.0.154"
+chrono = { version = "0.4.45", default-features = false, features = ["std", "alloc"] }

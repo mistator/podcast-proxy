@@ -13,6 +13,7 @@ pub mod grabbers;
 pub mod feed;
 pub mod ivoox;
 pub mod youtube;
+pub mod cache;
 
 struct AppState {
     youtube: RwLock<YouTube>,

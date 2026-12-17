@@ -53,7 +53,7 @@ mod tests {
     async fn grab_ivoox_feed() {
         let ivoox = Ivoox;
 
-        let feed = ivoox.make_feed(&Url::parse("https://www.ivoox.com/podcast-cuarto-milenio_sq_f17162_1.html").unwrap()).await;
+        let feed = ivoox.make_feed(&Url::parse("https://www.ivoox.com/podcast-cuarto-milenio_sq_f17162_1.html").unwrap(), &Url::parse("http://localhost:8080/").unwrap()).await;
 
         assert!(feed.is_ok())
     }
