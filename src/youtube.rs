@@ -101,29 +101,22 @@ pub struct YouTube {
 impl YouTube {
     pub async fn new() -> anyhow::Result<Self> {
         log::debug!("[YT-new] creating YT instance");
-        if let Some(dir) = ProjectDirs::from("", "", "feed") {
-            let dir = dir.cache_dir();
-            log::debug!("[YT-new] found cache dir: {:?}", dir);
+        let libraries_cache = Cache::new("libraries")?;
+        let output_cache = Cache::new("output")?;
 
-            let libraries_dir = dir.join("libraries");
-            let output_dir = dir.join("output");
+        log::debug!("[YT-new] downloading binaries for yt-dlp");
+        let downloader = Downloader::with_new_binaries(
+            libraries_cache.dir(), output_cache.dir()
+        )
+            .await?
+            .build()
+            .await?;
 
-            fs::create_dir_all(&libraries_dir)?;
-            fs::create_dir_all(&output_dir)?;
-
-            log::debug!("[YT-new] downloading binaries for yt-dlp");
-            let downloader = Downloader::with_new_binaries(libraries_dir, output_dir)
-                .await?
-                .build()
-                .await?;
-
-            Ok(Self {
-                downloader,
-                cache: Arc::new(Cache::new()?),
-                in_flight: Arc::new(Mutex::new(HashSet::new())),
-            })
-        } else { Err(anyhow!("could not create cache directroy")) }
-
+        Ok(Self {
+            downloader,
+            cache: Arc::new(Cache::new("youtube")?),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        })
     }
 
     /// Fetches, in a background thread, the per-video data of `ids` not already being fetched.

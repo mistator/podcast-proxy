@@ -2,7 +2,7 @@
 //! holding JSON data.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
 use anyhow::anyhow;
 use serde::de::DeserializeOwned;
@@ -38,21 +38,32 @@ fn resolve_dir(
         .ok_or(anyhow!("no cache directory: set {CACHE_DIR_ENV}, XDG_CACHE_HOME or HOME"))
 }
 
+/// Returns `subpath` if it is a relative path of plain names that stays inside the directory it
+/// is joined to: no `..`, root or prefix, and not empty.
+fn checked_subpath(subpath: &Path) -> anyhow::Result<&Path> {
+    let plain = subpath.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !plain || subpath.components().all(|c| c == Component::CurDir) {
+        return Err(anyhow!("invalid cache subpath: {subpath:?}"));
+    }
+    Ok(subpath)
+}
+
 impl Cache {
-    /// Opens the cache in, by priority: `$CACHE_DIR`, `$XDG_CACHE_HOME/podcast-proxy`,
-    /// `$HOME/.cache/podcast-proxy`. The directory is created if missing.
-    pub fn new() -> anyhow::Result<Self> {
+    /// Opens the cache in `subpath`, such as `youtube` or `videos/meta`, inside the first of:
+    /// `$CACHE_DIR`, `$XDG_CACHE_HOME/podcast-proxy`, `$HOME/.cache/podcast-proxy`. The
+    /// directory is created if missing. `subpath` must be relative and can't contain `..`.
+    pub fn new(subpath: impl AsRef<Path>) -> anyhow::Result<Self> {
         let dir = resolve_dir(
             env::var_os(CACHE_DIR_ENV),
             env::var_os("XDG_CACHE_HOME"),
             env::var_os("HOME"),
         )?;
 
-        Self::with_dir(dir)
+        Self::with_dir(dir.join(checked_subpath(subpath.as_ref())?))
     }
 
     /// Opens the cache in the given directory, creating it if missing.
-    pub fn with_dir(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
+    fn with_dir(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self { dir })
@@ -160,6 +171,16 @@ mod tests {
             assert!(cache.get::<u32>(key).is_err(), "{key:?} accepted");
         }
         fs::remove_dir_all(cache.dir()).unwrap();
+    }
+
+    #[test]
+    fn checks_subpaths() {
+        for subpath in ["youtube", "videos/meta", "./youtube"] {
+            assert!(checked_subpath(Path::new(subpath)).is_ok(), "{subpath:?} rejected");
+        }
+        for subpath in ["", ".", "..", "../escape", "a/../../b", "/absolute"] {
+            assert!(checked_subpath(Path::new(subpath)).is_err(), "{subpath:?} accepted");
+        }
     }
 
     #[test]
