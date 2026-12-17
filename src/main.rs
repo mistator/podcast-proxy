@@ -44,7 +44,7 @@ async fn home(data: web::Data<AppState>, settings: web::Data<Settings>, mut quer
             .make_feed(url, &settings.public_url)
             .await
             .map_err(|err| error::ErrorBadRequest(err.to_string())),
-        Some("www.youtube.com") => {
+        Some(_) if youtube::is_youtube_url(url) => {
             let youtube = data.youtube.read().unwrap();
             youtube.make_feed(url, &settings.public_url)
                 .await

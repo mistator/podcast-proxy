@@ -15,13 +15,13 @@ use crate::cache::Cache;
 use crate::feed::{Channel, Enclosure, Feed, Guid, ITunesImage, Item};
 use crate::grabbers::Grabber;
 
-/// Playlist as returned by `yt-dlp -J --flat-playlist`.
+/// Playlist or channel tab as returned by `yt-dlp -J --flat-playlist`.
 #[derive(Deserialize)]
 struct YtPlaylist {
-    id: String,
     title: String,
     description: Option<String>,
     channel: Option<String>,
+    webpage_url: Option<Url>,
     #[serde(default)]
     thumbnails: Vec<YtThumbnail>,
     #[serde(default)]
@@ -180,37 +180,86 @@ impl YouTube {
     }
 }
 
+/// Hosts of YouTube URLs: the site, its mobile and music versions, and short links.
+const YOUTUBE_HOSTS: [&str; 5] = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"];
+
+/// Whether `url` is a YouTube URL, on any of [`YOUTUBE_HOSTS`].
+pub fn is_youtube_url(url: &Url) -> bool {
+    url.domain().is_some_and(|domain| YOUTUBE_HOSTS.contains(&domain))
+}
+
+/// Channel tabs that list videos. Other tabs, or none, use `videos`.
+const CHANNEL_TABS: [&str; 3] = ["videos", "streams", "shorts"];
+/// Most videos listed in a channel feed: the newest ones, as channels list newest first.
+const CHANNEL_MAX_VIDEOS: usize = 1000;
+
+/// What yt-dlp lists for a feed.
+#[derive(Debug, PartialEq)]
+struct FeedSource {
+    url: String,
+    /// Most videos to list, from the top; `None` for all.
+    max_videos: Option<usize>,
+}
+
+/// The source of a feed: the playlist for a URL with a `list` parameter, such as a playlist or
+/// a video in one, or a channel's video tab for a channel URL (`/@handle`, `/channel/<id>`,
+/// `/c/<name>`, `/user/<name>`), as a bare channel lists its tabs, not videos. Channels are
+/// limited to their newest [`CHANNEL_MAX_VIDEOS`] videos.
+fn feed_source(url: &Url) -> anyhow::Result<FeedSource> {
+    if let Some((_, list_id)) = url.query_pairs().find(|(key, _)| key == "list") {
+        return Ok(FeedSource {
+            url: format!("https://www.youtube.com/playlist?list={list_id}"),
+            max_videos: None,
+        });
+    }
+
+    let segments: Vec<&str> = url.path_segments()
+        .map(|segments| segments.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let (channel, rest) = match segments.as_slice() {
+        [handle, rest @ ..] if handle.starts_with('@') => (handle.to_string(), rest),
+        [kind @ ("channel" | "c" | "user"), name, rest @ ..] => (format!("{kind}/{name}"), rest),
+        _ => return Err(anyhow!("not a playlist or channel url")),
+    };
+    let tab = rest.first().copied().filter(|tab| CHANNEL_TABS.contains(tab)).unwrap_or("videos");
+
+    Ok(FeedSource {
+        url: format!("https://www.youtube.com/{channel}/{tab}"),
+        max_videos: Some(CHANNEL_MAX_VIDEOS),
+    })
+}
+
 fn rfc2822(timestamp: i64) -> Option<String> {
     DateTime::from_timestamp(timestamp, 0).map(|date| date.to_rfc2822())
 }
 
 impl Grabber for YouTube {
     async fn make_feed(&self, url: &Url, public_url: &Url) -> anyhow::Result<Feed> {
-        if url.domain() != Some("www.youtube.com") {
+        if !is_youtube_url(url) {
             return Err(anyhow!("invalid url received"));
         }
 
-        let (_, list_id) = url.query_pairs().find(|(key, _)| {
-            dbg!(key);
-            key == "list"
-        })
-            .ok_or(anyhow!("invalid url"))?;
-
+        let source = feed_source(url)?;
+        let source_url = source.url.clone();
         let yt_dlp = self.libraries().youtube.clone();
-        let playlist_url = format!("https://www.youtube.com/playlist?list={list_id}");
+
         let output = actix_web::web::block(move || {
-            Command::new(yt_dlp)
-                .args(["-J", "--flat-playlist", "--no-warnings", "--extractor-args", "youtubetab:approximate_date"])
-                .arg(playlist_url)
-                .output()
+            let mut command = Command::new(yt_dlp);
+            command.args(["-J", "--flat-playlist", "--no-warnings", "--extractor-args", "youtubetab:approximate_date"]);
+            if let Some(max) = source.max_videos {
+                command.args(["--playlist-end", &max.to_string()]);
+            }
+            command.arg(source.url).output()
         }).await??;
         if !output.status.success() {
             return Err(anyhow!("yt-dlp failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
         let mut feed = serde_json::from_slice::<YtPlaylist>(&output.stdout)?;
         feed.entries.retain(YtItem::is_playable);
-        // yt-dlp lists thumbnails from worst to best
+        // yt-dlp lists thumbnails from worst to best (for a channel, the last is its avatar)
         let image = feed.thumbnails.last().map(|t| t.url.clone());
+        // videos in a channel tab don't name their channel
+        let channel_name = feed.channel.clone();
 
         // dates and descriptions aren't in the playlist: what isn't fetched yet will be on a later refresh
         self.fetch_videos(feed.entries.iter().map(|item| item.id.clone()));
@@ -220,9 +269,10 @@ impl Grabber for YouTube {
             channel: Channel {
                 title: feed.title.clone(),
                 itunes_title: Some(feed.title),
-                link: Url::parse(
-                    format!("https://www.youtube.com/playlist?list={}", feed.id).as_str(),
-                )?,
+                link: match feed.webpage_url {
+                    Some(link) => link,
+                    None => Url::parse(&source_url)?,
+                },
                 atom_link: None,
                 description: feed.description.unwrap_or_default(),
                 itunes_type: None,
@@ -258,7 +308,7 @@ impl Grabber for YouTube {
                         episode_type: None,
                         link: Some(url.clone()),
                         description: video.clone().and_then(|v| v.description),
-                        author: item.channel,
+                        author: item.channel.or_else(|| channel_name.clone()),
                         categories: vec![],
                         comments: None,
                         enclosure: Some(Enclosure {
@@ -298,6 +348,49 @@ impl Grabber for YouTube {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_feed_source() {
+        let source = |url: &str| feed_source(&Url::parse(url).unwrap()).ok().map(|s| s.url);
+        let some = |url: &str| Some(url.to_string());
+        let max_videos = |url: &str| feed_source(&Url::parse(url).unwrap()).unwrap().max_videos;
+
+        assert_eq!(max_videos("https://www.youtube.com/playlist?list=PL1"), None);
+        assert_eq!(max_videos("https://www.youtube.com/@NASA"), Some(CHANNEL_MAX_VIDEOS));
+
+        assert_eq!(source("https://www.youtube.com/playlist?list=PL1"), some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(source("https://www.youtube.com/watch?v=abc&list=PL1"), some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(source("https://www.youtube.com/@NASA"), some("https://www.youtube.com/@NASA/videos"));
+        assert_eq!(source("https://www.youtube.com/@NASA/"), some("https://www.youtube.com/@NASA/videos"));
+        assert_eq!(source("https://www.youtube.com/@NASA/streams"), some("https://www.youtube.com/@NASA/streams"));
+        assert_eq!(source("https://www.youtube.com/@NASA/featured"), some("https://www.youtube.com/@NASA/videos"));
+        assert_eq!(source("https://www.youtube.com/channel/UC123/shorts"), some("https://www.youtube.com/channel/UC123/shorts"));
+        assert_eq!(source("https://www.youtube.com/c/Name"), some("https://www.youtube.com/c/Name/videos"));
+        assert_eq!(source("https://www.youtube.com/user/name/videos"), some("https://www.youtube.com/user/name/videos"));
+        assert_eq!(source("https://www.youtube.com/watch?v=abc"), None);
+        assert_eq!(source("https://www.youtube.com/channel"), None);
+        assert_eq!(source("https://www.youtube.com/"), None);
+
+        // other hosts give the same sources
+        assert_eq!(source("https://youtube.com/@NASA"), some("https://www.youtube.com/@NASA/videos"));
+        assert_eq!(source("https://m.youtube.com/@NASA/streams"), some("https://www.youtube.com/@NASA/streams"));
+        assert_eq!(source("https://music.youtube.com/playlist?list=PL1"), some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(source("https://youtu.be/abc?list=PL1&si=x"), some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(source("https://youtu.be/abc"), None);
+    }
+
+    #[test]
+    fn recognizes_youtube_urls() {
+        let youtube = |url: &str| is_youtube_url(&Url::parse(url).unwrap());
+
+        for url in ["https://youtube.com/@a", "https://www.youtube.com/@a", "http://m.youtube.com/@a",
+                    "https://music.youtube.com/playlist?list=PL1", "https://youtu.be/abc", "https://WWW.YouTube.com/@a"] {
+            assert!(youtube(url), "{url} rejected");
+        }
+        for url in ["https://www.ivoox.com/a", "https://notyoutube.com/@a", "https://youtube.com.evil.com/@a"] {
+            assert!(!youtube(url), "{url} accepted");
+        }
+    }
 
     #[actix_web::test]
     async fn test() {
